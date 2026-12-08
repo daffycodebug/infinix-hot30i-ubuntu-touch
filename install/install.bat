@@ -10,11 +10,14 @@ where fastboot >nul 2>nul || set FB=%~dp0platform-tools\fastboot.exe
 
 rem The GitHub release ships the image in parts (2 GB asset limit): join them once.
 set IMG=x669c-ubuntu-touch-system.img
+set IMG_SHA256=d573ede71edd0c7eca25b0b0c67557689f2fa791fcc181f4bd40de264fa1461b
 if not exist %IMG% if exist %IMG%.part1 (
     echo Joining %IMG% from its parts...
-    copy /b %IMG%.part1+%IMG%.part2+%IMG%.part3 %IMG% >nul || (echo Joining failed. & pause & exit /b 1)
+    copy /b %IMG%.part1+%IMG%.part2 %IMG% >nul || (echo Joining failed. & pause & exit /b 1)
 )
 if not exist %IMG% (echo %IMG% not found. Download all release files into this folder. & pause & exit /b 1)
+echo Checking the image (takes a minute)...
+certutil -hashfile %IMG% SHA256 | findstr /i "%IMG_SHA256%" >nul || (echo The image is damaged or incomplete: download it again. & del %IMG% & pause & exit /b 1)
 
 echo.
 echo  Ubuntu Touch for Infinix Hot 30i (X669C)

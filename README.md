@@ -32,8 +32,8 @@ stock kernel of firmware 240314V613.
 ## Install
 
 1. Download **all files** of the [latest release](../../releases/latest) into one folder
-   (the system image comes in three parts because of GitHub's 2 GB file limit; the
-   installer joins them).
+   (the system image comes in two parts because of GitHub's 2 GB file limit; the
+   installer joins and checks them).
 2. Windows: run `install.bat`. Linux/macOS: `sh install.sh`.
 
 Manual steps:
