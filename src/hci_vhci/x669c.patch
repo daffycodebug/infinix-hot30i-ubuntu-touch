@@ -1,0 +1,21 @@
+--- hci_vhci.c.orig	2026-12-07 01:39:51.677435735 +0300
++++ hci_vhci-x669c.c	2026-12-07 01:40:01.013926701 +0300
+@@ -200,6 +200,18 @@
+ 
+ 		hci_skb_pkt_type(skb) = pkt_type;
+ 
++		/* x669c: the MT6765 controller (behind Android's Bluetooth HAL) claims
++		 * "Synchronization Train" in extended features page 2 but answers
++		 * Read Synchronization Train Parameters with "Unknown HCI Command",
++		 * which makes the 4.19 core abort the whole init. Hide that feature bit
++		 * in the Command Complete of Read Local Extended Features (page 2):
++		 * evt 0x0e, plen, ncmd, opcode 0x1004, status, page, max, features[8]. */
++		if (pkt_type == HCI_EVENT_PKT && skb->len >= 16 &&
++		    skb->data[0] == HCI_EV_CMD_COMPLETE &&
++		    get_unaligned_le16(skb->data + 3) == HCI_OP_READ_LOCAL_EXT_FEATURES &&
++		    skb->data[5] == 0 && skb->data[6] == 2)
++			skb->data[8] &= ~LMP_SYNC_TRAIN;
++
+ 		ret = hci_recv_frame(data->hdev, skb);
+ 		break;
+ 

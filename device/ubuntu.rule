@@ -1,0 +1,9 @@
+permissive su
+permissive phhsu_daemon
+allow * su binder *
+allow * phhsu_daemon binder *
+allow * su fd use
+allow * phhsu_daemon fd use
+allow * su process sigchld
+allow * phhsu_daemon process sigchld
+allow mtk_hal_sensors appdomain_tmpfs file { read write getattr map }

@@ -1,0 +1,393 @@
+#!/system/bin/sh
+# =============================================================================
+# /system/bin/ubuntu-gsi-launcher — Halium-style chroot pivot (AIDL variant)
+# =============================================================================
+# Started by /system/etc/init/ubuntu-gsi.rc once
+#
+#   property:sys.boot_completed=1 && property:persist.ubuntu_gsi.enable=1
+#
+# Performs the following pivot:
+#   1. Mount the Ubuntu rootfs.erofs from /system/usr/share/ubuntu-gsi/.
+#   2. Layer overlayfs upper from /data/uhl_overlay/upper on top.
+#   3. Bind-mount Android namespaces (/vendor, /dev, /sys, /proc,
+#      /dev/binderfs, /dev/socket, /data, …) into the merged tree.
+#   4. Stop SurfaceFlinger / bootanim so the GPU and FB are free.
+#   5. nsenter --mount + chroot into the merged tree and exec systemd.
+#
+# Android stays alive underneath: zygote, hwservicemanager, every vendor HAL
+# service and the binder devices keep running inside their original mount
+# namespace. Mir (started by Lomiri inside the chroot) reaches the GPU via
+# libhybris which dlopens the vendor EGL/GLES libraries through bind-mounted
+# /vendor and /system_real.
+#
+# Exit codes:
+#   0   chrooted successfully (this script never returns from a successful exec)
+#   10  rootfs.erofs missing
+#   11  overlayfs assembly failed
+#   12  bind-mount failed
+#   13  switch_root/chroot failed
+# =============================================================================
+
+set -eu
+
+LOG_TAG="ubuntu-gsi-launcher"
+log() {
+    # Send to logcat so journalctl-style debugging works on Android side too.
+    /system/bin/log -t "$LOG_TAG" "$*" 2>/dev/null || true
+    echo "[$LOG_TAG] $*" 1>&2
+}
+
+fail() {
+    rc=$1
+    msg=$2
+    log "FATAL ($rc): $msg"
+    setprop persist.ubuntu_gsi.failed 1 2>/dev/null || true
+    exit "$rc"
+}
+
+# -----------------------------------------------------------------------------
+# Paths & tunables
+# -----------------------------------------------------------------------------
+SYSTEM_ROOTFS_EROFS="/system/usr/share/ubuntu-gsi/rootfs.erofs"
+SYSTEM_ROOTFS_SHA256_FILE="/system/usr/share/ubuntu-gsi/rootfs.erofs.sha256"
+DATA_ROOTFS_DIR="/data/ubuntu-gsi"
+ROOTFS_EROFS="$DATA_ROOTFS_DIR/rootfs.erofs"
+ROOTFS_EROFS_BAK="$DATA_ROOTFS_DIR/rootfs.erofs.bak"
+ROOTFS_EROFS_SHA256_FILE="$DATA_ROOTFS_DIR/rootfs.erofs.sha256"
+# X669C: the system seed is gzipped (an uncompressed one doesn't fit in super next to the
+# stock partitions) and the device files (pre-pivot hook, scripts, kernel module, Halium
+# image) ship in /system/usr/share/x669c and are copied to /data on first boot / update.
+SYSTEM_ROOTFS_GZ="$SYSTEM_ROOTFS_EROFS.gz"
+ROOTFS_VERIFIED="$DATA_ROOTFS_DIR/rootfs.erofs.verified"
+X669C_SEED="/system/usr/share/x669c"
+FIRSTBOOT_MARKER="/data/uhl_overlay/.firstboot_complete"
+SETUP_WIZARD_PENDING="/data/uhl_overlay/.setup_wizard_pending"
+OVERLAY_BASE="/halium/base"
+OVERLAY_UPPER="/data/uhl_overlay/upper"
+OVERLAY_WORK="/data/uhl_overlay/work"
+OVERLAY_MERGED="/halium/merged"
+
+# System-as-root: / is the read-only system partition, so /halium needs a tmpfs.
+mountpoint -q /halium || mount -t tmpfs -o mode=0755 tmpfs /halium \
+    || fail 11 "tmpfs on /halium failed"
+
+# FBE f2fs can't be an overlayfs upper on 4.19: keep the overlay state
+# (upper/work, snapshots, markers) in an ext4 image mounted on /data/uhl_overlay.
+UHL_IMG=/data/ubuntu-gsi/uhl_overlay.img
+mkdir -p /data/uhl_overlay /data/ubuntu-gsi
+# X669C: Ubuntu gets up to 40 GB (sparse file, so it only takes what is written), but
+# /data keeps at least 6 GB for Android; an existing smaller image is grown once.
+# (mksh arithmetic is 32-bit: a 40 GB byte count wraps to 0, so convert with awk)
+uhl_size_mb() { stat -c %s "$UHL_IMG" 2>/dev/null | awk '{printf "%d", $1 / 1048576}'; }
+uhl_target_mb() {
+    _avail_mb=$(df -k /data | awk 'NR==2 {printf "%d", $4 / 1024}')
+    _have_mb=$(uhl_size_mb); _have_mb=${_have_mb:-0}
+    _t=$(( _avail_mb + _have_mb - 6144 ))
+    [ "$_t" -gt 40960 ] && _t=40960
+    [ "$_t" -lt 8192 ] && _t=8192
+    echo "$_t"
+}
+if ! mountpoint -q /data/uhl_overlay; then
+    UHL_MB=$(uhl_target_mb)
+    if [ ! -f "$UHL_IMG" ]; then
+        log "Creating ${UHL_MB} MB overlay image"
+        truncate -s "${UHL_MB}M" "$UHL_IMG" && mke2fs -t ext4 -F -q -L uhl_overlay "$UHL_IMG" \
+            || fail 11 "overlay image create failed"
+    elif _cur=$(uhl_size_mb) && [ -n "$_cur" ] && [ "$_cur" -gt 0 ] && [ $(( _cur + 512 )) -lt "$UHL_MB" ]; then
+        log "Growing overlay image to ${UHL_MB} MB"
+        _rc=0; e2fsck -fy "$UHL_IMG" >/dev/null 2>&1 || _rc=$?   # (set -e: 1 = errors fixed)
+        # never shrink: truncate only grows here (checked above), resize2fs only grows
+        if [ "$_rc" -le 1 ] && [ "$UHL_MB" -gt "$_cur" ] && truncate -s "${UHL_MB}M" "$UHL_IMG"; then
+            resize2fs "$UHL_IMG" >/dev/null 2>&1 || log "WARN: overlay resize2fs failed"
+        else
+            log "WARN: overlay image not grown (fsck problem)"
+        fi
+    fi
+    chcon u:object_r:vold_data_file:s0 "$UHL_IMG" 2>/dev/null || true
+    mount -t ext4 -o loop,noatime "$UHL_IMG" /data/uhl_overlay \
+        || fail 11 "overlay image mount failed"
+fi
+
+mkdir -p "$OVERLAY_BASE" "$OVERLAY_UPPER" "$OVERLAY_WORK" "$OVERLAY_MERGED" \
+         /halium /data/uhl_overlay "$DATA_ROOTFS_DIR" 2>/dev/null || true
+# X669C: init's umask is 077, so a fresh upper dir is 0700 and becomes the mode of the
+# container's "/": every non-root user then gets EACCES on all paths (no session starts).
+chmod 755 "$OVERLAY_UPPER" 2>/dev/null || true
+
+sha256_bin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "sha256sum"
+        return 0
+    fi
+    if command -v toybox >/dev/null 2>&1; then
+        echo "toybox sha256sum"
+        return 0
+    fi
+    return 1
+}
+
+hash_file() {
+    _f="$1"
+    _bin="$(sha256_bin 2>/dev/null || true)"
+    [ -n "$_bin" ] || return 1
+    $_bin "$_f" 2>/dev/null | awk '{print $1}'
+}
+
+expected_rootfs_hash() {
+    # X669C: the system seed's hash first, so a newer system image replaces the /data copy
+    if [ -f "$SYSTEM_ROOTFS_SHA256_FILE" ]; then
+        awk '{print $1}' "$SYSTEM_ROOTFS_SHA256_FILE" 2>/dev/null | head -n 1
+        return 0
+    fi
+    if [ -f "$ROOTFS_EROFS_SHA256_FILE" ]; then
+        awk '{print $1}' "$ROOTFS_EROFS_SHA256_FILE" 2>/dev/null | head -n 1
+        return 0
+    fi
+    hash_file "$SYSTEM_ROOTFS_EROFS" || true
+}
+
+rootfs_valid() {
+    _f="$1"
+    [ -f "$_f" ] || return 1
+    _exp="$(expected_rootfs_hash)"
+    [ -n "$_exp" ] || return 0
+    # X669C: hashing the 3 GB image took ~30 s on every boot; hash it once, then trust hash+size
+    _size="$(stat -c %s "$_f" 2>/dev/null)"
+    [ "$_f" = "$ROOTFS_EROFS" ] && [ "$(cat "$ROOTFS_VERIFIED" 2>/dev/null)" = "$_exp $_size" ] && return 0
+    _got="$(hash_file "$_f" || true)"
+    [ -n "$_got" ] || return 1
+    [ "$_got" = "$_exp" ] || return 1
+    [ "$_f" = "$ROOTFS_EROFS" ] && echo "$_exp $_size" > "$ROOTFS_VERIFIED"
+    return 0
+}
+
+write_hash_file() {
+    _f="$1"
+    _hash="$(hash_file "$_f" || true)"
+    [ -n "$_hash" ] || return 0
+    echo "$_hash  rootfs.erofs" > "$ROOTFS_EROFS_SHA256_FILE"
+}
+
+restore_rootfs_from_system() {
+    # X669C: no .bak copy (another 3 GB on /data); the seed in /system is the backup
+    rm -f "$ROOTFS_VERIFIED" "$ROOTFS_EROFS_BAK"
+    if [ -f "$SYSTEM_ROOTFS_GZ" ]; then
+        log "Unpacking userdata rootfs from the gzipped system seed"
+        zcat "$SYSTEM_ROOTFS_GZ" > "$ROOTFS_EROFS.tmp" && mv -f "$ROOTFS_EROFS.tmp" "$ROOTFS_EROFS" \
+            || { rm -f "$ROOTFS_EROFS.tmp"; fail 10 "failed to unpack rootfs from system seed"; }
+    elif [ -f "$SYSTEM_ROOTFS_EROFS" ]; then
+        log "Restoring userdata rootfs from system seed"
+        cp -f "$SYSTEM_ROOTFS_EROFS" "$ROOTFS_EROFS" || fail 10 "failed to restore rootfs from system seed"
+    else
+        fail 10 "system seed rootfs missing at $SYSTEM_ROOTFS_EROFS(.gz)"
+    fi
+    rootfs_valid "$ROOTFS_EROFS" || fail 10 "rootfs from system seed has the wrong checksum"
+    write_hash_file "$ROOTFS_EROFS"
+}
+
+ensure_userdata_rootfs() {
+    if rootfs_valid "$ROOTFS_EROFS"; then
+        log "Primary userdata rootfs is valid"
+        [ -f "$ROOTFS_EROFS_SHA256_FILE" ] || write_hash_file "$ROOTFS_EROFS"
+        return 0
+    fi
+
+    log "Primary userdata rootfs missing/corrupt, trying backup"
+    if rootfs_valid "$ROOTFS_EROFS_BAK"; then
+        cp -f "$ROOTFS_EROFS_BAK" "$ROOTFS_EROFS" || fail 10 "failed to restore primary rootfs from backup"
+        write_hash_file "$ROOTFS_EROFS"
+        log "Restored primary userdata rootfs from backup"
+        return 0
+    fi
+
+    log "Backup rootfs missing/corrupt, restoring from system seed"
+    restore_rootfs_from_system
+}
+
+# Mark this run.
+log "Halium-style launcher starting (AIDL variant)."
+log "  rootfs:   $ROOTFS_EROFS"
+log "  upper:    $OVERLAY_UPPER"
+log "  merged:   $OVERLAY_MERGED"
+
+# -----------------------------------------------------------------------------
+# 1. Rootfs A/B self-heal on userdata + initial setup trigger
+# -----------------------------------------------------------------------------
+ensure_userdata_rootfs
+
+# X669C device files: installed on first boot and whenever the system image brings a new version.
+install_x669c_files() {
+    [ -f "$X669C_SEED/version" ] || return 0
+    cmp -s "$X669C_SEED/version" "$DATA_ROOTFS_DIR/x669c-version" && return 0
+    log "Installing X669C device files $(cat "$X669C_SEED/version")"
+    for _f in "$X669C_SEED"/files/*; do
+        if [ -f "$_f" ]; then cp -pf "$_f" "$DATA_ROOTFS_DIR/"; fi
+    done
+    if [ -f "$X669C_SEED/android-rootfs.img.gz" ]; then
+        zcat "$X669C_SEED/android-rootfs.img.gz" > "$DATA_ROOTFS_DIR/android-rootfs.img.tmp" \
+            && mv -f "$DATA_ROOTFS_DIR/android-rootfs.img.tmp" "$DATA_ROOTFS_DIR/android-rootfs.img" \
+            || log "WARN: android-rootfs.img unpack failed"
+        chcon u:object_r:vold_data_file:s0 "$DATA_ROOTFS_DIR/android-rootfs.img" 2>/dev/null || true
+    fi
+    mkdir -p "$DATA_ROOTFS_DIR/switch" && chmod 777 "$DATA_ROOTFS_DIR/switch"
+    cp -f "$X669C_SEED/version" "$DATA_ROOTFS_DIR/x669c-version"
+}
+install_x669c_files
+
+if [ ! -f "$FIRSTBOOT_MARKER" ]; then
+    log "First-boot marker missing — scheduling setup wizard"
+    touch "$SETUP_WIZARD_PENDING" 2>/dev/null || true
+fi
+
+# -----------------------------------------------------------------------------
+# 2. Erofs base mount
+# -----------------------------------------------------------------------------
+
+if ! mountpoint -q "$OVERLAY_BASE"; then
+    log "Mounting rootfs.erofs (read-only) at $OVERLAY_BASE"
+    # 4.19 MTK: the loop kthread may only read vold_data_file, and erofs has no
+    # security xattr handler, so label the whole mount with context=.
+    chcon u:object_r:vold_data_file:s0 "$ROOTFS_EROFS" 2>/dev/null || true
+    mount -t erofs -o ro,loop,context=u:object_r:rootfs:s0 "$ROOTFS_EROFS" "$OVERLAY_BASE" \
+        || fail 10 "erofs mount failed"
+fi
+
+# -----------------------------------------------------------------------------
+# 3. Snapshot rotation (1->2->3, GC > 3) — preserved from the previous arch
+# -----------------------------------------------------------------------------
+SNAP1="/data/uhl_overlay/snapshot.1"
+SNAP2="/data/uhl_overlay/snapshot.2"
+SNAP3="/data/uhl_overlay/snapshot.3"
+
+if [ -f "/data/uhl_overlay/rollback" ]; then
+    log "Rollback trigger detected → restoring snapshot.1"
+    if [ -d "$SNAP1" ]; then
+        rm -rf "$OVERLAY_UPPER" "$OVERLAY_WORK"
+        cp -a "$SNAP1" "$OVERLAY_UPPER"
+        mkdir -p "$OVERLAY_WORK"
+        rm -f /data/uhl_overlay/rollback
+        log "Rollback succeeded"
+    else
+        log "No snapshot.1 — rollback skipped"
+    fi
+else
+    # Full per-boot copies of a multi-GB upper take minutes and fill the overlay
+    # image; snapshot.1 is only created on demand now.
+    log "snapshot rotation disabled"
+fi
+
+# -----------------------------------------------------------------------------
+# 4. OverlayFS assembly
+# -----------------------------------------------------------------------------
+if ! mountpoint -q "$OVERLAY_MERGED"; then
+    log "Assembling overlayfs"
+    mount -t overlay overlay \
+        -o "lowerdir=$OVERLAY_BASE,upperdir=$OVERLAY_UPPER,workdir=$OVERLAY_WORK" \
+        "$OVERLAY_MERGED" \
+        || fail 11 "overlay assembly failed"
+fi
+
+mountpoint -q "$OVERLAY_MERGED" || fail 11 "overlay validation failed"
+
+# The rootfs build left the project's own files owned by the CI user (uid 1001).
+find "$OVERLAY_MERGED/" -xdev -user 1001 -exec chown -h 0:0 {} + 2>/dev/null || true
+
+# -----------------------------------------------------------------------------
+# 5. Bind Android namespaces into the merged tree
+# -----------------------------------------------------------------------------
+bind() {
+    src=$1; dst=$2; opts=${3:-}
+    [ -e "$src" ] || { log "skip bind $src (missing)"; return 0; }
+    [ -e "$OVERLAY_MERGED$dst" ] || mkdir -p "$OVERLAY_MERGED$dst" 2>/dev/null || true
+    if [ -f "$src" ] && [ ! -d "$src" ]; then
+        : > "$OVERLAY_MERGED$dst" 2>/dev/null || true
+    fi
+    case "$opts" in
+        rec) mount --rbind "$src" "$OVERLAY_MERGED$dst" ;;
+        *)   mount --bind  "$src" "$OVERLAY_MERGED$dst" ;;
+    esac || fail 12 "bind $src -> $dst failed"
+    log "bind $src -> $OVERLAY_MERGED$dst"
+}
+
+bind /vendor       /vendor
+bind /system       /system_real
+bind /dev          /dev          rec
+bind /dev/binderfs /dev/binderfs rec
+bind /proc         /proc         rec
+bind /sys          /sys          rec
+bind /data         /data
+bind /data/uhl_overlay /var/lib/ubuntu-gsi
+[ -d /dev/socket ] && bind /dev/socket /dev/socket rec || true
+[ -d /mnt/vendor  ] && bind /mnt/vendor /mnt/vendor rec || true
+
+# Make sure /halium itself is reachable from inside the chroot so the
+# launcher can find its own log/state for diagnostics.
+[ -d "$OVERLAY_MERGED/halium" ] || mkdir -p "$OVERLAY_MERGED/halium"
+mount --rbind /halium "$OVERLAY_MERGED/halium" || true
+
+# -----------------------------------------------------------------------------
+# 6. Hand the GPU off
+# -----------------------------------------------------------------------------
+if [ -x /system/bin/ubuntu-gsi-stop-android-ui ]; then
+    log "Stopping Android UI services for GPU hand-off"
+    /system/bin/ubuntu-gsi-stop-android-ui || log "ui stop returned non-zero (continuing)"
+fi
+
+# Touch controller pre-pivot preparation (F8/MT6897 NVT)
+TOUCH_PREP=/data/local/tmp/ubuntu-gsi-touch-prep.sh
+[ -x "$TOUCH_PREP" ] || TOUCH_PREP=/system/bin/ubuntu-gsi-touch-prep
+[ -x "$TOUCH_PREP" ] || TOUCH_PREP=/system/bin/ubuntu-gsi-touch-prep.sh
+
+if [ -x "$TOUCH_PREP" ]; then
+    if ! "$TOUCH_PREP" pre_pivot "$OVERLAY_MERGED"; then
+        fail 13 "touch prep pre_pivot failed (see /data/local/tmp/touch-prep-fail.log)"
+    fi
+    if ! "$TOUCH_PREP" gpu_prep; then
+        fail 13 "touch prep gpu_prep failed"
+    fi
+    if ! "$TOUCH_PREP" auto_finish; then
+        fail 13 "touch prep auto_finish failed (see /data/local/tmp/touch-prep-fail.log)"
+    fi
+else
+    log "WARN: ubuntu-gsi-touch-prep missing — Mir/NVT patches may be incomplete"
+fi
+
+# -----------------------------------------------------------------------------
+# 7. Sanity: systemd present?
+# -----------------------------------------------------------------------------
+SYSTEMD="/lib/systemd/systemd"
+if [ ! -x "$OVERLAY_MERGED$SYSTEMD" ]; then
+    fail 13 "systemd missing inside merged tree at $SYSTEMD"
+fi
+
+# -----------------------------------------------------------------------------
+# 8. Pivot.
+#
+#    We use chroot rather than switch_root because Android init must keep
+#    its own root mount; tearing it down would kill HAL services we still
+#    rely on.  The chroot scopes only this process tree.
+#
+#    `nsenter --mount=/proc/self/ns/mnt` is a no-op but documents intent.
+# -----------------------------------------------------------------------------
+log "exec chroot -> systemd"
+setprop persist.ubuntu_gsi.failed 0 2>/dev/null || true
+
+# Pass the absolute log target; systemd will redirect its journal-kmsg
+# stream into the kernel ring buffer where logcat -b kernel can read it.
+# systemd refuses to be a system manager unless it is PID 1, so give it its
+# own PID namespace. The new mount namespace is made a recursive slave first:
+# Android's /dev, /sys, ... still propagate in, but nothing systemd mounts
+# (its own /proc in particular) can leak back out into Android.
+# Device-local hook kept on /data (SELinux rules, Halium system mounts).
+[ -f /data/ubuntu-gsi/pre-pivot.sh ] && . /data/ubuntu-gsi/pre-pivot.sh
+
+export OVERLAY_MERGED SYSTEMD
+exec unshare -p -f -m /system/bin/sh -c '
+    chroot "$OVERLAY_MERGED" /bin/mount --make-rslave / || exit 13
+    umount -l "$OVERLAY_MERGED/proc" 2>/dev/null
+    mount -t proc proc "$OVERLAY_MERGED/proc" || exit 13
+    exec chroot "$OVERLAY_MERGED" "$SYSTEMD" --log-target=kmsg --unit=graphical.target
+'
+
+# Should never reach here.
+fail 13 "exec returned"

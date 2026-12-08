@@ -1,0 +1,6 @@
+#!/system/bin/sh
+# /system/bin/ubuntu-gsi-stop-android-ui — X669C. Turns Android's Wi-Fi off cleanly while
+# the framework is still up (otherwise the MTK Wi-Fi driver stays busy and Ubuntu can't
+# scan), then runs the GSI's original script.
+[ -f /data/ubuntu-gsi/android-wifi-off.sh ] && sh /data/ubuntu-gsi/android-wifi-off.sh
+exec /system/bin/sh /system/usr/share/x669c/ubuntu-gsi-stop-android-ui.orig "$@"
